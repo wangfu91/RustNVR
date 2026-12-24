@@ -299,3 +299,40 @@ async fn reports_missing_ffmpeg_to_the_viewer() {
     feeder.abort();
     server.shutdown().await;
 }
+
+/// Exercise the actual WHEP handler with a camera fixture and a client
+/// that only offers H.264. The response must not advertise HEVC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webrtc_h264_only_receiver_falls_back() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (server, feeder) = h265_source(LiveSettings::default()).await;
+    let addr = server.local_addr();
+    let offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+        m=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\n\
+        a=ice-ufrag:test\r\na=ice-pwd:fixture-test-signaling-123\r\na=setup:actpass\r\na=rtcp-mux\r\n\
+        a=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n\
+        a=rtpmap:102 H264/90000\r\na=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n";
+    let request = format!(
+        "POST /api/v1/cameras/cam/live/webrtc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",
+        offer.len()
+    );
+    let response = timeout(Duration::from_secs(5), async {
+        loop {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            if !response.contains("no recent picture") {
+                break response;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    feeder.abort();
+    server.shutdown().await;
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    assert!(response.contains("a=rtpmap:102 H264/90000"), "{response}");
+    assert!(!response.contains("H265/90000"));
+}

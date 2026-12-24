@@ -7,6 +7,10 @@ précautions) sont sur la page de chaque
 
 ## Non publiée
 
+### Nouveautés
+- **Direct WebRTC** : diffusion H.265 sans réencodage pour les récepteurs
+  compatibles, avec conversion H.264 pour les autres.
+
 ### Corrections
 - **Direct WebRTC** : le lecteur conserve l’image quand le son arrive
   dans un flux distinct, au lieu de remplacer la vidéo par le son.

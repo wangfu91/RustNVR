@@ -8,11 +8,16 @@ type Status = { kind: 'connecting' } | { kind: 'playing' } | { kind: 'error'; me
 
 /**
  * Low-latency live view over WebRTC (WHEP): the browser sends its offer, the
- * server answers and sends H.264 over UDP (H.265 cameras go through the
- * H.264 conversion). Needs a direct UDP path to the server (local network).
+ * server answers and sends H.264 or compatible HEVC over UDP. Retry once
+ * with H.264 if HEVC is negotiated but the browser cannot display it.
  * `audio`: also ask for the sound, sent when it is Opus (G.711 cameras).
  */
 export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }: { cameraId: string; stream?: LiveStream; large?: boolean; audio?: boolean }) {
+  return <Session key={JSON.stringify([cameraId, stream, audio])} cameraId={cameraId} stream={stream} large={large} audio={audio} />
+}
+
+function Session({ cameraId, stream, large, audio }: { cameraId: string; stream: LiveStream | undefined; large: boolean; audio: boolean }) {
+  const [forceH264, setForceH264] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<Status>({ kind: 'connecting' })
   // Muted until the viewer turns the sound on (browsers block autoplay with sound).
@@ -28,7 +33,14 @@ export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }:
       setStatus({ kind: 'error', message: t('webrtcPlayer.thisBrowserDoesNotSupport') })
       return
     }
+    setStatus({ kind: 'connecting' })
     let closed = false
+    let hevc = false
+    let decodeTimer: number | undefined
+    const retryH264 = () => {
+      if (!closed && hevc && !forceH264) setForceH264(true)
+    }
+    const controller = new AbortController()
     const pc = new RTCPeerConnection()
     pc.addTransceiver('video', { direction: 'recvonly' })
     if (audio) pc.addTransceiver('audio', { direction: 'recvonly' })
@@ -62,9 +74,14 @@ export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }:
           pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && resolve()
           window.setTimeout(resolve, 2_000)
         })
-        const q = stream ? `?stream=${stream}` : ''
+        if (closed) return
+        const query = new URLSearchParams()
+        if (stream) query.set('stream', stream)
+        if (forceH264) query.set('transcode', 'h264')
+        const q = query.size ? `?${query}` : ''
         const res = await fetch(`${API_BASE}/cameras/${encodeURIComponent(cameraId)}/live/webrtc${q}`, {
           method: 'POST',
+          signal: controller.signal,
           headers: { 'Content-Type': 'application/sdp' },
           body: pc.localDescription?.sdp ?? '',
           credentials: 'same-origin',
@@ -81,25 +98,34 @@ export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }:
           throw new Error(message)
         }
         if (closed) return
+        hevc = /^a=rtpmap:\d+ H265\/90000\s*$/im.test(body)
         await pc.setRemoteDescription({ type: 'answer', sdp: body })
+        if (closed || !hevc || forceH264) return
+        // Audio alone can fire 'playing'. Require a decoded video frame.
+        decodeTimer = window.setTimeout(() => {
+          if (!video.videoWidth && pc.connectionState === 'connected') retryH264()
+        }, 12_000)
       } catch (e) {
+        if (hevc && !forceH264) return retryH264()
         if (!closed) setStatus({ kind: 'error', message: e instanceof Error ? e.message : String(e) })
       }
     })()
     return () => {
       closed = true
+      controller.abort()
+      window.clearTimeout(decodeTimer)
       window.clearTimeout(timer)
       pc.ontrack = null
       if (video.srcObject === playback) video.srcObject = null
       pc.close()
     }
-  }, [cameraId, stream, audio])
+  }, [cameraId, stream, audio, forceH264])
 
   return (
     <div className="relative h-full w-full bg-black">
       <video
         ref={videoRef}
-        muted
+        muted={muted}
         autoPlay
         playsInline
         className="h-full w-full object-contain"

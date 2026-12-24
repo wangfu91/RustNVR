@@ -26,7 +26,7 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse as _, Response};
 use bytes::Bytes;
-use rustnvr_core::VideoFrame;
+use rustnvr_core::{VideoCodec, VideoFrame};
 use rustnvr_recorder::live_mux::{LiveMuxer, Push};
 use rustnvr_stream::LiveTap;
 use serde::Deserialize;
@@ -273,7 +273,7 @@ fn host_ips(client: std::net::IpAddr) -> Vec<std::net::IpAddr> {
 
 /// `POST /cameras/{id}/live/webrtc?stream=main|sub` (WHEP): SDP offer in the
 /// body, SDP answer in the response. H.264 cameras are sent as is; H.265
-/// cameras through the live H.264 conversion.
+/// cameras pass through for compatible receivers, otherwise convert to H.264.
 pub(crate) async fn webrtc(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
@@ -292,26 +292,39 @@ pub(crate) async fn webrtc(
     };
     let source =
         source.ok_or_else(|| ApiError::not_found(format!("camera {id:?} is not streaming")))?;
-    let codec = source.subscribe().0.first().map(|f| f.params.codec);
-    let tap = match codec {
-        Some(rustnvr_core::VideoCodec::H264) => source,
-        Some(_) => {
-            if !state.live_settings().transcode {
-                return Err(ApiError::unavailable(
-                    "WebRTC needs H.264: enable live.transcode for this H.265 camera",
-                ));
-            }
-            state
-                .transcoders
-                .get_or_start(
-                    format!("{id}/{stream}"),
-                    source,
-                    state.live_settings(),
-                    state.shutdown.clone(),
-                )
-                .tap
+    let offer = rustnvr_webrtc::SdpOffer::from_sdp_string(&offer)
+        .map_err(|e| ApiError::bad_request(format!("invalid SDP: {e}")))?;
+    let params = source
+        .subscribe()
+        .0
+        .first()
+        .map(|f| f.params.clone())
+        .ok_or_else(|| ApiError::unavailable("no recent picture from the camera"))?;
+    let direct_hevc = params.codec == VideoCodec::H265
+        && q.transcode.as_deref() != Some("h264")
+        && rustnvr_webrtc::accepts_hevc(&offer, &params.sample_entry);
+    let codec = if direct_hevc {
+        VideoCodec::H265
+    } else {
+        VideoCodec::H264
+    };
+    let tap = if params.codec == codec {
+        source
+    } else {
+        if !state.live_settings().transcode {
+            return Err(ApiError::unavailable(
+                "This receiver needs H.264: enable live.transcode for this H.265 camera",
+            ));
         }
-        None => return Err(ApiError::unavailable("no recent picture from the camera")),
+        state
+            .transcoders
+            .get_or_start(
+                format!("{id}/{stream}"),
+                source,
+                state.live_settings(),
+                state.shutdown.clone(),
+            )
+            .tap
     };
     if tap.viewers() >= MAX_VIEWERS_PER_CAMERA {
         return Err(ApiError::unavailable(format!(
@@ -320,7 +333,7 @@ pub(crate) async fn webrtc(
     }
     let ips = host_ips(peer.ip());
     let session = state.shutdown.child_token();
-    let answer = rustnvr_webrtc::start_session(&offer, tap, &ips, session.clone())
+    let answer = rustnvr_webrtc::start_session(offer, codec, tap, &ips, session.clone())
         .await
         .map_err(ApiError::bad_request)?;
     // Ended within a few seconds when the account loses the camera; the

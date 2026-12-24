@@ -1,4 +1,4 @@
-//! Live view over WebRTC (prototype): one H.264 stream per viewer, sent with
+//! Live view over WebRTC (prototype): one H.264 or H.265 stream per viewer, sent with
 //! str0m (sans-IO WebRTC) from a [`LiveTap`], without re-encoding.
 //!
 //! Signaling follows WHEP: the browser POSTs an SDP offer (receive-only
@@ -6,18 +6,17 @@
 //! STUN/TURN: the viewer must reach this machine directly, typically on the
 //! local network). Each viewer gets its own UDP socket on an ephemeral port.
 //!
-//! H.264 only (browsers do not take H.265 over WebRTC): for H.265 cameras the
+//! When the receiver cannot decode the camera’s HEVC profile and level, the
 //! caller passes the tap of the H.264 conversion. Sound when it is Opus (the
 //! G.711 of cameras, converted by `rustnvr_stream::g711`) and the browser asks
 //! for it; browsers take no AAC over WebRTC.
 
-use bytes::Bytes;
 use rustnvr_core::{VideoCodec, VideoFrame};
 use rustnvr_stream::LiveTap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use str0m::change::SdpOffer;
+pub use str0m::change::SdpOffer;
 use str0m::format::Codec;
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
@@ -29,23 +28,87 @@ use tokio_util::sync::CancellationToken;
 /// A session that does not connect within this delay is dropped.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Concatenated parameter sets (SPS, PPS) of an `avc1` sample entry, in
-/// Annex B form, to send before each key frame.
-pub fn h264_parameter_sets(sample_entry: &[u8]) -> Option<Vec<u8>> {
-    // avc1 entry: 8-byte box header, 78-byte visual sample entry, then child
-    // boxes including avcC.
+fn decoder_config<'a>(sample_entry: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    // VisualSampleEntry: 8-byte box header and 78 bytes before child boxes.
     let children = sample_entry.get(86..)?;
     let mut pos = 0;
-    let avcc = loop {
+    loop {
         let size = u32::from_be_bytes(children.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        if children.get(pos + 4..pos + 8)? == b"avcC" {
-            break children.get(pos + 8..pos + size)?;
+        if children.get(pos + 4..pos + 8)? == name {
+            return children.get(pos + 8..pos + size);
         }
         if size < 8 {
             return None;
         }
         pos += size;
+    }
+}
+
+/// Annex B parameter sets from a Main profile, Main tier HEVC sample entry.
+/// Only accept the four-byte NAL lengths used by our live frames.
+fn hevc_config(entry: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let h = decoder_config(entry, b"hvcC")?;
+    if *h.first()? != 1 || *h.get(1)? != 1 || h.get(21)? & 3 != 3 {
+        return None;
+    }
+    let mut pos = 23;
+    let mut sets = [Vec::new(), Vec::new(), Vec::new()];
+    for _ in 0..*h.get(22)? {
+        let count = u16::from_be_bytes(h.get(pos + 1..pos + 3)?.try_into().ok()?);
+        pos += 3;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes(h.get(pos..pos + 2)?.try_into().ok()?));
+            pos += 2;
+            let nal = h.get(pos..pos + len)?;
+            pos += len;
+            if len < 2 {
+                return None;
+            }
+            let kind = (nal[0] >> 1) & 63;
+            if (32..=34).contains(&kind) {
+                let set = &mut sets[usize::from(kind - 32)];
+                set.extend_from_slice(&[0, 0, 0, 1]);
+                set.extend_from_slice(nal);
+            }
+        }
+    }
+    if sets.iter().any(Vec::is_empty) {
+        return None;
+    }
+    Some((h[12], sets.concat()))
+}
+
+/// Select direct HEVC only for an explicit compatible receiving video offer.
+/// str0m narrows levels during negotiation but cannot lower a camera's bitstream.
+pub fn accepts_hevc(offer: &SdpOffer, entry: &[u8]) -> bool {
+    let Some((level, _)) = hevc_config(entry) else {
+        return false;
     };
+    offer
+        .media_lines
+        .iter()
+        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_receiving())
+        .is_some_and(|m| {
+            m.rtp_params().iter().any(|p| {
+                let spec = p.spec();
+                m.pts.contains(&p.pt())
+                    && spec.codec == Codec::H265
+                    && spec.clock_rate == Frequency::NINETY_KHZ
+                    && spec.format.h265_profile_tier_level.is_some_and(|ptl| {
+                        ptl.profile_id() == 1
+                            && ptl.tier_flag() == 0
+                            && ptl.level_id() >= level
+                            && level > 0
+                            && level <= 180
+                    })
+            })
+        })
+}
+
+/// Concatenated parameter sets (SPS, PPS) of an `avc1` sample entry, in
+/// Annex B form, to send before each key frame.
+pub fn h264_parameter_sets(sample_entry: &[u8]) -> Option<Vec<u8>> {
+    let avcc = decoder_config(sample_entry, b"avcC")?;
     let mut out = Vec::new();
     let mut i = 5;
     let sps_count = avcc.get(i)? & 0x1f;
@@ -88,16 +151,16 @@ pub fn to_annex_b(mut data: &[u8], prefix: &[u8]) -> Vec<u8> {
 /// `cancel` is cancelled when it ends, so that a task watching the session
 /// stops with it.
 pub async fn start_session(
-    offer: &str,
+    offer: SdpOffer,
+    codec: VideoCodec,
     source: LiveTap,
     host_ips: &[IpAddr],
     cancel: CancellationToken,
 ) -> Result<String, String> {
-    let offer =
-        SdpOffer::from_sdp_string(offer).map_err(|e| format!("offre SDP invalide : {e}"))?;
     let mut rtc = RtcConfig::new()
         .clear_codecs()
-        .enable_h264(true)
+        .enable_h264(codec == VideoCodec::H264)
+        .enable_h265(codec == VideoCodec::H265)
         .enable_opus(true, false)
         .build(Instant::now());
     // One socket per address: str0m needs the exact local address of each
@@ -118,10 +181,10 @@ pub async fn start_session(
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("offre refusée : {e}"))?;
-    tracing::info!(candidates = ?candidates, "WebRTC viewer session starting");
+    tracing::info!(%codec, candidates = ?candidates, "WebRTC viewer session starting");
     tokio::spawn(async move {
         let ended = cancel.clone();
-        if let Err(e) = run(rtc, sockets, source, cancel).await {
+        if let Err(e) = run(rtc, sockets, source, cancel, codec).await {
             tracing::debug!(error = %e, "WebRTC session ended with an error");
         }
         ended.cancel();
@@ -131,6 +194,8 @@ pub async fn start_session(
 }
 
 struct Sender {
+    codec: VideoCodec,
+    skip_rasl: bool,
     mid: Option<Mid>,
     pt: Option<Pt>,
     /// Audio track and Opus payload type, when the browser asked for sound.
@@ -146,6 +211,7 @@ async fn run(
     sockets: Vec<Arc<UdpSocket>>,
     source: LiveTap,
     cancel: CancellationToken,
+    codec: VideoCodec,
 ) -> Result<(), String> {
     // Each socket forwards its datagrams with its own address.
     let (packets_tx, mut packets) =
@@ -167,6 +233,8 @@ async fn run(
     drop(packets_tx);
     let (_, mut frames) = source.subscribe();
     let mut s = Sender {
+        codec,
+        skip_rasl: false,
         mid: None,
         pt: None,
         audio_mid: None,
@@ -198,7 +266,13 @@ async fn run(
                         s.mid = Some(m.mid);
                         s.pt = rtc.writer(m.mid).and_then(|w| {
                             w.payload_params()
-                                .find(|p| p.spec().codec == Codec::H264)
+                                .find(|p| {
+                                    p.spec().codec
+                                        == match codec {
+                                            VideoCodec::H264 => Codec::H264,
+                                            VideoCodec::H265 => Codec::H265,
+                                        }
+                                })
                                 .map(|p| p.pt())
                         });
                     }
@@ -253,7 +327,7 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
     let (Some(mid), Some(pt)) = (s.mid, s.pt) else {
         return Ok(());
     };
-    if !s.connected || f.params.codec != VideoCodec::H264 {
+    if !s.connected || f.params.codec != s.codec {
         return Ok(());
     }
     if !s.started {
@@ -261,13 +335,26 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
             return Ok(());
         }
         s.started = true;
+        s.skip_rasl = s.codec == VideoCodec::H265;
+    } else if s.skip_rasl {
+        if rustnvr_stream::session::h265_is_rasl(&f.data) {
+            return Ok(());
+        }
+        s.skip_rasl = false;
     }
     let prefix = if f.is_key {
-        h264_parameter_sets(&f.params.sample_entry).unwrap_or_default()
+        match s.codec {
+            VideoCodec::H264 => h264_parameter_sets(&f.params.sample_entry).unwrap_or_default(),
+            VideoCodec::H265 => {
+                hevc_config(&f.params.sample_entry)
+                    .ok_or("invalid HEVC configuration")?
+                    .1
+            }
+        }
     } else {
         Vec::new()
     };
-    let data: Bytes = to_annex_b(&f.data, &prefix).into();
+    let data = to_annex_b(&f.data, &prefix);
     let clock = u64::from(f.params.clock_rate.max(1));
     let rtp = MediaTime::from_90khz(u64::try_from(f.pts).unwrap_or(0) * 90_000 / clock);
     let now = Instant::now();
@@ -275,7 +362,7 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
         return Ok(());
     };
     writer
-        .write(pt, now, rtp, data.to_vec())
+        .write(pt, now, rtp, data)
         .map_err(|e| e.to_string())?;
     send_audio(rtc, s, f, now)
 }
@@ -318,6 +405,70 @@ fn send_audio(rtc: &mut Rtc, s: &Sender, f: &VideoFrame, now: Instant) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_hevc() -> Vec<u8> {
+        let mut config = vec![0; 23];
+        config[0] = 1;
+        config[1] = 1;
+        config[12] = 150;
+        config[21] = 3;
+        config[22] = 3;
+        for kind in [34, 32, 33] {
+            config.extend_from_slice(&[kind, 0, 1, 0, 2, kind << 1, 1]);
+        }
+        let mut entry = vec![0; 86];
+        entry.extend_from_slice(
+            &u32::try_from(config.len() + 8)
+                .expect("short box")
+                .to_be_bytes(),
+        );
+        entry.extend_from_slice(b"hvcC");
+        entry.extend(config);
+        entry
+    }
+
+    #[test]
+    fn hevc_sets_and_truncated_config() {
+        let entry = sample_hevc();
+        assert_eq!(
+            hevc_config(&entry).expect("valid HEVC"),
+            (
+                150,
+                vec![0, 0, 0, 1, 64, 1, 0, 0, 0, 1, 66, 1, 0, 0, 0, 1, 68, 1]
+            )
+        );
+        for n in 0..entry.len() {
+            assert!(hevc_config(&entry[..n]).is_none());
+        }
+        let mut main10 = entry;
+        main10[95] = 2;
+        assert!(hevc_config(&main10).is_none());
+    }
+
+    #[test]
+    fn only_compatible_receivers_get_hevc() {
+        let sdp = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+            m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\n\
+            a=rtpmap:102 H264/90000\r\na=rtpmap:96 H265/90000\r\n\
+            a=fmtp:96 level-id=180;profile-id=1;tier-flag=0\r\na=setup:actpass\r\n";
+        let supports = |text: &str| {
+            accepts_hevc(
+                &SdpOffer::from_sdp_string(text).expect("valid offer"),
+                &sample_hevc(),
+            )
+        };
+        assert!(supports(sdp));
+        assert!(supports(&sdp.replace("180", "150")));
+        for (from, to) in [
+            ("180", "120"),
+            ("profile-id=1", "profile-id=2"),
+            ("tier-flag=0", "tier-flag=1"),
+            ("recvonly", "sendonly"),
+            ("H265", "VP8"),
+        ] {
+            assert!(!supports(&sdp.replace(from, to)), "{from} -> {to}");
+        }
+    }
 
     #[test]
     fn converts_access_units_to_annex_b() {
