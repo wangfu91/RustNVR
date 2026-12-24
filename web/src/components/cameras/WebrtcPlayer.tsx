@@ -20,7 +20,8 @@ export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }:
 
 function Session({ cameraId, stream, large, audio }: { cameraId: string; stream: LiveStream | undefined; large: boolean; audio: boolean }) {
   const canConvert = useCapability('live_transcode') === true
-  const [forceH264, setForceH264] = useState(false)
+  // null: initial offer. An empty string keeps older servers compatible.
+  const [replacement, setReplacement] = useState<string | null>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<Status>({ kind: 'connecting' })
   // Muted until the viewer turns the sound on (browsers block autoplay with sound).
@@ -38,10 +39,12 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
     }
     setStatus({ kind: 'connecting' })
     let closed = false
+    const forceH264 = replacement !== null
+    let ticket = ''
     let hevc = false
     let decodeTimer: number | undefined
     const retryH264 = () => {
-      if (!closed && hevc && canConvert && !forceH264) setForceH264(true)
+      if (!closed && hevc && canConvert && !forceH264) setReplacement(ticket)
     }
     const controller = new AbortController()
     const pc = new RTCPeerConnection()
@@ -85,7 +88,10 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
         const res = await fetch(`${API_BASE}/cameras/${encodeURIComponent(cameraId)}/live/webrtc${q}`, {
           method: 'POST',
           signal: controller.signal,
-          headers: { 'Content-Type': 'application/sdp' },
+          headers: {
+            'Content-Type': 'application/sdp',
+            ...(replacement ? { 'X-RustNVR-Replace': replacement } : {}),
+          },
           body: pc.localDescription?.sdp ?? '',
           credentials: 'same-origin',
         })
@@ -101,6 +107,7 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
           throw new Error(message)
         }
         if (closed) return
+        ticket = res.headers.get('X-RustNVR-Replace') ?? ''
         hevc = /^a=rtpmap:\d+ H265\/90000\s*$/im.test(body)
         await pc.setRemoteDescription({ type: 'answer', sdp: body })
         if (closed || !hevc || forceH264 || !canConvert) return
@@ -137,7 +144,7 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
       if (video.srcObject === playback) video.srcObject = null
       pc.close()
     }
-  }, [cameraId, stream, audio, forceH264, canConvert])
+  }, [cameraId, stream, audio, replacement, canConvert])
 
   return (
     <div className="relative h-full w-full bg-black">

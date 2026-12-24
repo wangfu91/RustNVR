@@ -301,9 +301,13 @@ async fn reports_missing_ffmpeg_to_the_viewer() {
 }
 
 async fn whep(addr: std::net::SocketAddr, offer: &str) -> String {
+    post_whep(addr, offer, "", "").await
+}
+
+async fn post_whep(addr: std::net::SocketAddr, offer: &str, query: &str, headers: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let request = format!(
-        "POST /api/v1/cameras/cam/live/webrtc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",
+        "POST /api/v1/cameras/cam/live/webrtc{query} HTTP/1.1\r\nHost: {addr}\r\n{headers}Content-Type: application/sdp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{offer}",
         offer.len()
     );
     timeout(Duration::from_secs(5), async {
@@ -384,6 +388,79 @@ async fn mixed_hevc_avc_and_websocket_viewers_share_camera_limit() {
     .await
     .unwrap();
     drop(viewers);
+    feeder.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eighth_viewer_can_replace_unconnected_hevc_once() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let (server, feeder) = h265_source(LiveSettings::default()).await;
+    let addr = server.local_addr();
+    let url = format!("ws://{addr}/api/v1/cameras/cam/live");
+    let mut viewers = Vec::new();
+    for _ in 0..7 {
+        viewers.push(tokio_tungstenite::connect_async(&url).await.unwrap().0);
+    }
+    let offer = AVC_OFFER.replace("SAVPF 102", "SAVPF 96 102")
+        + "a=rtpmap:96 H265/90000\r\na=fmtp:96 level-id=180;profile-id=1;tier-flag=0\r\n";
+    let direct = whep(addr, &offer).await;
+    assert!(direct.contains("a=rtpmap:96 H265/90000"), "{direct}");
+    // Deliberately never connect ICE, as when setRemoteDescription fails.
+    let header = direct
+        .lines()
+        .find(|line| line.starts_with("x-rustnvr-replace:"))
+        .unwrap();
+    let header = format!("{header}\r\n");
+    let query = "?transcode=h264";
+    for (q, h) in [
+        (query, "x-rustnvr-replace: unknown\r\n"),
+        ("", header.as_str()),
+    ] {
+        let denied = post_whep(addr, &offer, q, h).await;
+        assert!(denied.starts_with("HTTP/1.1 503"), "{denied}");
+    }
+    let fallback = post_whep(addr, &offer, query, &header).await;
+    assert!(
+        fallback.starts_with("HTTP/1.1 201") && fallback.contains("a=rtpmap:102 H264/90000"),
+        "{fallback}"
+    );
+    assert!(!fallback.contains("H265/90000"));
+    let replay = post_whep(addr, &offer, query, &header).await;
+    assert!(replay.starts_with("HTTP/1.1 503"), "{replay}");
+    drop(viewers);
+    feeder.abort();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bundled_port_zero_video_works_without_transcoding() {
+    let (server, feeder) = h265_source(LiveSettings {
+        transcode: false,
+        ..LiveSettings::default()
+    })
+    .await;
+    let offer=AVC_OFFER.replace("BUNDLE 0","BUNDLE 0 1")
+        .replace("m=video 9 UDP/TLS/RTP/SAVPF 102","m=audio 9 UDP/TLS/RTP/SAVPF 111")
+        .replace("a=rtpmap:102", "a=rtpmap:111 opus/48000/2\r\nm=video 0 UDP/TLS/RTP/SAVPF 96 102\r\n\
+            c=IN IP4 0.0.0.0\r\na=mid:1\r\na=bundle-only\r\na=recvonly\r\na=rtcp-mux\r\na=setup:actpass\r\n\
+            a=rtpmap:96 H265/90000\r\na=fmtp:96 level-id=180;profile-id=1;tier-flag=0\r\na=rtpmap:102");
+    let response = whep(server.local_addr(), &offer).await;
+    assert!(
+        response.starts_with("HTTP/1.1 201") && response.contains("a=rtpmap:96 H265/90000"),
+        "{response}"
+    );
+    assert!(response.contains("a=group:BUNDLE 0 1") && response.contains("a=sendonly"));
+    let rejected = whep(
+        server.local_addr(),
+        &offer
+            .replace("BUNDLE 0 1", "BUNDLE 0")
+            .replace("a=bundle-only\r\n", ""),
+    )
+    .await;
+    assert!(!rejected.starts_with("HTTP/1.1 201"), "{rejected}");
     feeder.abort();
     server.shutdown().await;
 }

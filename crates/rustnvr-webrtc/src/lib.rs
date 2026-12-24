@@ -109,10 +109,25 @@ impl Hevc {
 // Configure str0m with an exact offered level. Its default (180) may rank
 // a lower, incompatible PT above a higher compatible one.
 fn select_hevc(offer: &SdpOffer, entry: &[u8]) -> Option<Hevc> {
-    let line = offer
-        .media_lines
+    // str0m's bundle_mids() is private. Read the parsed session attributes
+    // only, matching complete MID tokens. Port zero alone does not reject a
+    // secondary max-bundle line (RFC 8843).
+    let bundle = offer
+        .session
+        .attrs
         .iter()
-        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_receiving())?;
+        .map(ToString::to_string)
+        .find(|a| a.starts_with("a=group:BUNDLE "));
+    let line = offer.media_lines.iter().find(|m| {
+        m.typ.to_string() == "video"
+            && m.direction().is_receiving()
+            && (!m.disabled
+                || (m.check_consistent().is_none()
+                    && bundle.as_ref().is_some_and(|group| {
+                        let mid = m.mid().to_string();
+                        group.split_ascii_whitespace().skip(1).any(|id| id == mid)
+                    })))
+    })?;
     line.rtp_params()
         .iter()
         .filter(|p| line.pts.contains(&p.pt()))
@@ -254,13 +269,13 @@ impl Prepared {
             VideoCodec::H264
         }
     }
-    /// Start the session and release its viewer slot when the task exits.
-    pub fn start(
+    /// The caller owns the session lifetime. Dropping the future stops
+    /// the sender and its UDP readers before the viewer permit is reused.
+    pub fn into_session(
         self,
         source: LiveTap,
         cancel: CancellationToken,
-        slot: tokio::sync::OwnedSemaphorePermit,
-    ) -> String {
+    ) -> (String, impl Future<Output = ()> + Send + 'static) {
         let codec = self.codec();
         let Self {
             rtc,
@@ -268,17 +283,15 @@ impl Prepared {
             answer,
             hevc,
         } = self;
-        tracing::info!(%codec,"WebRTC viewer session starting");
-        tokio::spawn(async move {
-            let _slot = slot;
-            let ended = cancel.clone();
+        let session = async move {
+            let _ended = cancel.clone().drop_guard();
+            tracing::info!(%codec, "WebRTC viewer session starting");
             if let Err(e) = run(rtc, sockets, source, cancel, codec, hevc).await {
                 tracing::debug!(error = %e, "WebRTC session ended with an error");
             }
-            ended.cancel();
             tracing::info!("WebRTC viewer session ended");
-        });
-        answer
+        };
+        (answer, session)
     }
 }
 

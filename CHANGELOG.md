@@ -12,6 +12,9 @@ précautions) sont sur la page de chaque
   compatibles, avec conversion H.264 pour les autres.
 
 ### Corrections
+- **WebRTC** : le repli H.264 conserve la place du spectateur même à la
+  limite de huit connexions. La vidéo H.265 reste disponible lorsque le
+  client partage le transport de la piste audio (`max-bundle`).
 - **Direct WebRTC** : vérification du niveau H.265 négocié, y compris lors
   d’un changement de flux. Le délai de décodage commence à la réception de
   la vidéo, après la connexion et l’attente de la première image clé.

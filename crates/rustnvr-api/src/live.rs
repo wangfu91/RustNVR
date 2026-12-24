@@ -33,8 +33,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::watch;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, watch};
 
 /// Viewers per camera; each costs one copy of the stream on the network.
 pub(crate) const MAX_VIEWERS_PER_CAMERA: usize = 8;
@@ -42,11 +42,54 @@ pub(crate) const MAX_VIEWERS_PER_CAMERA: usize = 8;
 /// Reserve one slot per external viewer before starting any conversion.
 /// WebSocket and WHEP share the same camera budget, including both streams.
 #[derive(Default)]
-pub(crate) struct ViewerLimits(Mutex<HashMap<String, Weak<Semaphore>>>);
+pub(crate) struct ViewerLimits {
+    cameras: Mutex<HashMap<String, Weak<Semaphore>>>,
+    replacements: Mutex<HashMap<String, Replacement>>,
+}
+
+const REPLACE_HEADER: &str = "x-rustnvr-replace";
+type Handoff = oneshot::Sender<OwnedSemaphorePermit>;
+
+struct Replacement {
+    camera: String,
+    stream: &'static str,
+    username: Option<String>,
+    request: oneshot::Sender<Handoff>,
+}
+
+enum Admission {
+    New(OwnedSemaphorePermit),
+    Replace(oneshot::Sender<Handoff>),
+}
 
 impl ViewerLimits {
+    // Claim once, scoped to the original account, camera and resolved stream.
+    // No mutex is held across SDP negotiation or the handoff.
+    fn admit(
+        &self,
+        token: Option<&str>,
+        camera: &str,
+        stream: &str,
+        username: Option<&str>,
+    ) -> Result<Admission, ApiError> {
+        if let Some(token) = token {
+            let mut map = self.replacements.lock().unwrap_or_else(|e| e.into_inner());
+            if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(token.to_owned())
+            {
+                let old = entry.get();
+                if old.camera == camera
+                    && old.stream == stream
+                    && old.username.as_deref() == username
+                {
+                    return Ok(Admission::Replace(entry.remove().request));
+                }
+            }
+        }
+        self.reserve(camera).map(Admission::New)
+    }
+
     fn reserve(&self, id: &str) -> Result<OwnedSemaphorePermit, ApiError> {
-        let mut limits = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut limits = self.cameras.lock().unwrap_or_else(|e| e.into_inner());
         limits.retain(|_, s| s.strong_count() > 0);
         let slots = limits.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
             let slots = Arc::new(Semaphore::new(MAX_VIEWERS_PER_CAMERA));
@@ -303,6 +346,7 @@ pub(crate) async fn webrtc(
     Query(q): Query<LiveQuery>,
     axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     principal: Option<axum::Extension<Principal>>,
+    headers: axum::http::HeaderMap,
     offer: String,
 ) -> Result<Response, ApiError> {
     let camera = state
@@ -315,7 +359,13 @@ pub(crate) async fn webrtc(
     };
     let source =
         source.ok_or_else(|| ApiError::not_found(format!("camera {id:?} is not streaming")))?;
-    let slot = state.viewers.reserve(&id)?;
+    let username = principal.as_ref().and_then(|p| p.0.username.as_deref());
+    let replace = if q.transcode.as_deref() == Some("h264") {
+        headers.get(REPLACE_HEADER).and_then(|v| v.to_str().ok())
+    } else {
+        None
+    };
+    let admission = state.viewers.admit(replace, &id, stream, username)?;
     let params = source
         .latest_params()
         .ok_or_else(|| ApiError::unavailable("no recent picture from the camera"))?;
@@ -325,14 +375,29 @@ pub(crate) async fn webrtc(
         .await
         .map_err(ApiError::bad_request)?;
     let codec = prepared.codec();
+    if params.codec != codec && !state.live_settings().transcode {
+        return Err(ApiError::unavailable(
+            "This receiver needs H.264: enable live.transcode for this H.265 camera",
+        ));
+    }
+    // Retire the old session only once the replacement is ready. If the
+    // previous viewer already left, use the normal admission limit.
+    let slot = match admission {
+        Admission::New(slot) => slot,
+        Admission::Replace(request) => {
+            let (send, receive) = oneshot::channel();
+            if request.send(send).is_ok()
+                && let Ok(slot) = receive.await
+            {
+                slot
+            } else {
+                state.viewers.reserve(&id)?
+            }
+        }
+    };
     let tap = if params.codec == codec {
         source
     } else {
-        if !state.live_settings().transcode {
-            return Err(ApiError::unavailable(
-                "This receiver needs H.264: enable live.transcode for this H.265 camera",
-            ));
-        }
         state
             .transcoders
             .get_or_start(
@@ -344,7 +409,60 @@ pub(crate) async fn webrtc(
             .tap
     };
     let session = state.shutdown.child_token();
-    let answer = prepared.start(tap, session.clone(), slot);
+    let (answer, run) = prepared.into_session(tap, session.clone());
+    let mut response = (
+        axum::http::StatusCode::CREATED,
+        [(axum::http::header::CONTENT_TYPE, "application/sdp")],
+        answer,
+    )
+        .into_response();
+    if codec == VideoCodec::H265 {
+        let (token, _) = crate::auth::new_token().map_err(ApiError::internal)?;
+        response.headers_mut().insert(
+            REPLACE_HEADER,
+            token
+                .parse()
+                .map_err(|_| ApiError::internal("invalid replacement header".to_owned()))?,
+        );
+        let (request, receive) = oneshot::channel();
+        let replacement = Replacement {
+            camera: id.clone(),
+            stream,
+            username: username.map(str::to_owned),
+            request,
+        };
+        state
+            .viewers
+            .replacements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), replacement);
+        let state = state.clone();
+        let ended = session.clone();
+        tokio::spawn(async move {
+            // select drops the old sender before we transfer its permit. There
+            // is no release/reacquire race with a ninth viewer.
+            let handoff = tokio::select! {
+                ()=run=>None,
+                Ok(request)=receive=>Some(request),
+            };
+            ended.cancel();
+            state
+                .viewers
+                .replacements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token);
+            if let Some(send) = handoff {
+                let _ = send.send(slot);
+            }
+        });
+    } else {
+        tokio::spawn(async move {
+            let _slot = slot;
+            run.await;
+        });
+    }
     // Ended within a few seconds when the account loses the camera; the
     // watch stops with the session (its token is cancelled when it ends).
     if principal.is_some() {
@@ -365,10 +483,43 @@ pub(crate) async fn webrtc(
             }
         });
     }
-    Ok((
-        axum::http::StatusCode::CREATED,
-        [(axum::http::header::CONTENT_TYPE, "application/sdp")],
-        answer,
-    )
-        .into_response())
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_is_scoped_and_single_use() {
+        let limits = ViewerLimits::default();
+        let slots: Vec<_> = (0..MAX_VIEWERS_PER_CAMERA)
+            .map(|_| limits.reserve("cam").ok().expect("slot"))
+            .collect();
+        let (request, _rx) = oneshot::channel();
+        limits.replacements.lock().expect("lock").insert(
+            "ticket".into(),
+            Replacement {
+                camera: "cam".into(),
+                stream: "main",
+                username: Some("alice".into()),
+                request,
+            },
+        );
+        let admit = |cam: &str, stream: &str, user: &str| {
+            limits.admit(Some("ticket"), cam, stream, Some(user))
+        };
+        assert!(matches!(
+            admit("other", "main", "alice"),
+            Ok(Admission::New(_))
+        ));
+        assert!(admit("cam", "sub", "alice").is_err());
+        assert!(admit("cam", "main", "bob").is_err());
+        assert!(matches!(
+            admit("cam", "main", "alice"),
+            Ok(Admission::Replace(_))
+        ));
+        assert!(admit("cam", "main", "alice").is_err());
+        drop(slots);
+    }
 }

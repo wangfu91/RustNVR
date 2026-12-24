@@ -923,7 +923,14 @@ avec la réponse SDP du serveur.
   l’envoi. Si les paramètres de la caméra deviennent incompatibles, la session
   est fermée avant l’envoi de la première image incompatible. Le client doit
   alors renégocier. Les caméras H.264 restent en envoi direct ;
-- le plafond de 8 spectateurs est commun avec `/live` (503 au-delà) ;
+- une ligne vidéo de port zéro reste recevable si son MID figure dans le
+  groupe BUNDLE (`max-bundle`) ;
+- le plafond de 8 spectateurs est commun avec `/live` (503 au-delà).
+  La réponse H.265 fournit un en-tête opaque `X-RustNVR-Replace`. Lors du
+  repli, le client le renvoie dans le POST `transcode=h264` pour reprendre
+  la place de la session précédente, même avant la connexion ICE. Usage
+  unique, limité au même compte, à la même caméra et au même flux. Un
+  identifiant absent ou périmé entraîne une admission ordinaire ;
 - candidats ICE « host » uniquement (pas de STUN/TURN) : l'adresse locale par
   laquelle le serveur joint le client, une socket UDP à port éphémère par
   spectateur. Le navigateur doit pouvoir joindre le serveur en UDP (réseau
