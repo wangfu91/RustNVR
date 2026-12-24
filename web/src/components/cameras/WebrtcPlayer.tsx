@@ -2,6 +2,8 @@ import { LoaderCircle, TriangleAlert, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { API_BASE, UNAUTHORIZED_EVENT } from '../../api/client'
 import type { LiveStream } from '../../api/endpoints'
+import { hevcFallback } from './hevcFallback'
+import { useCapability } from '../../data/DataContext'
 import { t } from '../../lib/i18n'
 
 type Status = { kind: 'connecting' } | { kind: 'playing' } | { kind: 'error'; message: string }
@@ -17,6 +19,7 @@ export function WebrtcPlayer({ cameraId, stream, large = false, audio = false }:
 }
 
 function Session({ cameraId, stream, large, audio }: { cameraId: string; stream: LiveStream | undefined; large: boolean; audio: boolean }) {
+  const canConvert = useCapability('live_transcode') === true
   const [forceH264, setForceH264] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const [status, setStatus] = useState<Status>({ kind: 'connecting' })
@@ -38,7 +41,7 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
     let hevc = false
     let decodeTimer: number | undefined
     const retryH264 = () => {
-      if (!closed && hevc && !forceH264) setForceH264(true)
+      if (!closed && hevc && canConvert && !forceH264) setForceH264(true)
     }
     const controller = new AbortController()
     const pc = new RTCPeerConnection()
@@ -100,13 +103,28 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
         if (closed) return
         hevc = /^a=rtpmap:\d+ H265\/90000\s*$/im.test(body)
         await pc.setRemoteDescription({ type: 'answer', sdp: body })
-        if (closed || !hevc || forceH264) return
-        // Audio alone can fire 'playing'. Require a decoded video frame.
-        decodeTimer = window.setTimeout(() => {
-          if (!video.videoWidth && pc.connectionState === 'connected') retryH264()
-        }, 12_000)
+        if (closed || !hevc || forceH264 || !canConvert) return
+        const shouldRetry = hevcFallback()
+        const check = async () => {
+          if (closed) return
+          let received = false
+          if (pc.connectionState === 'connected' && !video.videoWidth) {
+            try {
+              const stats = await pc.getStats()
+              stats.forEach((r) => {
+                if (r.type === 'inbound-rtp' && (r.kind ?? r.mediaType) === 'video' && r.packetsReceived > 0) received = true
+              })
+            } catch {
+              // A closed peer may reject getStats. Do not infer a decode error.
+            }
+          }
+          if (closed) return
+          if (shouldRetry(performance.now(), pc.connectionState, received, video.videoWidth > 0)) return retryH264()
+          decodeTimer = window.setTimeout(check, 1_000)
+        }
+        void check()
       } catch (e) {
-        if (hevc && !forceH264) return retryH264()
+        if (hevc && canConvert && !forceH264) return retryH264()
         if (!closed) setStatus({ kind: 'error', message: e instanceof Error ? e.message : String(e) })
       }
     })()
@@ -119,7 +137,7 @@ function Session({ cameraId, stream, large, audio }: { cameraId: string; stream:
       if (video.srcObject === playback) video.srcObject = null
       pc.close()
     }
-  }, [cameraId, stream, audio, forceH264])
+  }, [cameraId, stream, audio, forceH264, canConvert])
 
   return (
     <div className="relative h-full w-full bg-black">

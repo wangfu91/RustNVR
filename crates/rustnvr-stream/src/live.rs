@@ -20,6 +20,7 @@ pub const GOP_CACHE_MAX_BYTES: usize = 4 << 20;
 
 #[derive(Default)]
 struct GopCache {
+    params: Option<Arc<rustnvr_core::VideoParams>>,
     frames: Vec<VideoFrame>,
     bytes: usize,
     /// False when the current GOP did not fit: wait for the next key frame.
@@ -65,6 +66,7 @@ impl LiveTap {
     /// derived streams (e.g. an H.264 conversion).
     pub fn publish(&self, frame: &VideoFrame) {
         let mut gop = self.gop();
+        gop.params = Some(frame.params.clone());
         let other_session = gop
             .frames
             .first()
@@ -89,6 +91,11 @@ impl LiveTap {
         if self.inner.tx.receiver_count() > 0 {
             let _ = self.inner.tx.send(frame.clone());
         }
+    }
+
+    /// Codec negotiation remains possible even when a long GOP exceeds the cache.
+    pub fn latest_params(&self) -> Option<Arc<rustnvr_core::VideoParams>> {
+        self.gop().params.clone()
     }
 
     /// Joins the stream: returns the frames since the last key frame (possibly
@@ -168,6 +175,10 @@ mod tests {
         assert!(
             tap.subscribe().0.is_empty(),
             "over the cap: wait for next key"
+        );
+        assert!(
+            tap.latest_params().is_some(),
+            "long GOP still has codec metadata"
         );
         tap.publish(&frame(1, 2, true, 10));
         assert_eq!(tap.subscribe().0.len(), 1);

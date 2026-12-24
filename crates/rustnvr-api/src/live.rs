@@ -30,12 +30,36 @@ use rustnvr_core::{VideoCodec, VideoFrame};
 use rustnvr_recorder::live_mux::{LiveMuxer, Push};
 use rustnvr_stream::LiveTap;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Viewers per camera; each costs one copy of the stream on the network.
 pub(crate) const MAX_VIEWERS_PER_CAMERA: usize = 8;
+
+/// Reserve one slot per external viewer before starting any conversion.
+/// WebSocket and WHEP share the same camera budget, including both streams.
+#[derive(Default)]
+pub(crate) struct ViewerLimits(Mutex<HashMap<String, Weak<Semaphore>>>);
+
+impl ViewerLimits {
+    fn reserve(&self, id: &str) -> Result<OwnedSemaphorePermit, ApiError> {
+        let mut limits = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        limits.retain(|_, s| s.strong_count() > 0);
+        let slots = limits.get(id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(MAX_VIEWERS_PER_CAMERA));
+            limits.insert(id.to_owned(), Arc::downgrade(&slots));
+            slots
+        });
+        slots.try_acquire_owned().map_err(|_| {
+            ApiError::unavailable(format!(
+                "at most {MAX_VIEWERS_PER_CAMERA} live viewers per camera"
+            ))
+        })
+    }
+}
 
 #[derive(Deserialize)]
 pub(crate) struct LiveQuery {
@@ -63,6 +87,7 @@ pub(crate) async fn handler(
     };
     let source =
         source.ok_or_else(|| ApiError::not_found(format!("camera {id:?} is not streaming")))?;
+    let slot = state.viewers.reserve(&id)?;
     let (tap, failure) = match q.transcode.as_deref() {
         None => (source, None),
         Some("h264") => {
@@ -85,11 +110,6 @@ pub(crate) async fn handler(
             )));
         }
     };
-    if tap.viewers() >= MAX_VIEWERS_PER_CAMERA {
-        return Err(ApiError::unavailable(format!(
-            "at most {MAX_VIEWERS_PER_CAMERA} live viewers per camera"
-        )));
-    }
     // The converted stream keeps the sound (passed around FFmpeg); a camera
     // whose sound is not recorded is not heard live either.
     let audio = q.audio.as_deref() == Some("1") && camera.record_audio;
@@ -97,7 +117,10 @@ pub(crate) async fn handler(
         who: principal.map(|p| p.0),
         camera: id,
     };
-    Ok(ws.on_upgrade(move |socket| client(state, tap, failure, socket, audio, viewer)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let _slot = slot;
+        client(state, tap, failure, socket, audio, viewer).await
+    }))
 }
 
 /// Who watches which camera, to stop when the account loses it.
@@ -292,22 +315,16 @@ pub(crate) async fn webrtc(
     };
     let source =
         source.ok_or_else(|| ApiError::not_found(format!("camera {id:?} is not streaming")))?;
-    let offer = rustnvr_webrtc::SdpOffer::from_sdp_string(&offer)
-        .map_err(|e| ApiError::bad_request(format!("invalid SDP: {e}")))?;
+    let slot = state.viewers.reserve(&id)?;
     let params = source
-        .subscribe()
-        .0
-        .first()
-        .map(|f| f.params.clone())
+        .latest_params()
         .ok_or_else(|| ApiError::unavailable("no recent picture from the camera"))?;
-    let direct_hevc = params.codec == VideoCodec::H265
-        && q.transcode.as_deref() != Some("h264")
-        && rustnvr_webrtc::accepts_hevc(&offer, &params.sample_entry);
-    let codec = if direct_hevc {
-        VideoCodec::H265
-    } else {
-        VideoCodec::H264
-    };
+    let direct = (params.codec == VideoCodec::H265 && q.transcode.as_deref() != Some("h264"))
+        .then_some(params.sample_entry.as_ref());
+    let prepared = rustnvr_webrtc::prepare(&offer, direct, &host_ips(peer.ip()))
+        .await
+        .map_err(ApiError::bad_request)?;
+    let codec = prepared.codec();
     let tap = if params.codec == codec {
         source
     } else {
@@ -326,16 +343,8 @@ pub(crate) async fn webrtc(
             )
             .tap
     };
-    if tap.viewers() >= MAX_VIEWERS_PER_CAMERA {
-        return Err(ApiError::unavailable(format!(
-            "at most {MAX_VIEWERS_PER_CAMERA} live viewers per camera"
-        )));
-    }
-    let ips = host_ips(peer.ip());
     let session = state.shutdown.child_token();
-    let answer = rustnvr_webrtc::start_session(offer, codec, tap, &ips, session.clone())
-        .await
-        .map_err(ApiError::bad_request)?;
+    let answer = prepared.start(tap, session.clone(), slot);
     // Ended within a few seconds when the account loses the camera; the
     // watch stops with the session (its token is cancelled when it ends).
     if principal.is_some() {

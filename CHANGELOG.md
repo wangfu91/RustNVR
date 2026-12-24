@@ -12,6 +12,11 @@ précautions) sont sur la page de chaque
   compatibles, avec conversion H.264 pour les autres.
 
 ### Corrections
+- **Direct WebRTC** : vérification du niveau H.265 négocié, y compris lors
+  d’un changement de flux. Le délai de décodage commence à la réception de
+  la vidéo, après la connexion et l’attente de la première image clé.
+- **Direct** : la limite de huit spectateurs par caméra est commune aux
+  flux directs et convertis, en WebSocket comme en WebRTC.
 - **Direct WebRTC** : le lecteur conserve l’image quand le son arrive
   dans un flux distinct, au lieu de remplacer la vidéo par le son.
 

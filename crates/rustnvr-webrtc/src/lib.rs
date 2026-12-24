@@ -16,8 +16,8 @@ use rustnvr_stream::LiveTap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-pub use str0m::change::SdpOffer;
-use str0m::format::Codec;
+use str0m::change::SdpOffer;
+use str0m::format::{Codec, PayloadParams};
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
@@ -78,31 +78,47 @@ fn hevc_config(entry: &[u8]) -> Option<(u8, Vec<u8>)> {
     Some((h[12], sets.concat()))
 }
 
-/// Select direct HEVC only for an explicit compatible receiving video offer.
-/// str0m narrows levels during negotiation but cannot lower a camera's bitstream.
-pub fn accepts_hevc(offer: &SdpOffer, entry: &[u8]) -> bool {
-    let Some((level, _)) = hevc_config(entry) else {
-        return false;
-    };
-    offer
+#[derive(Clone, Copy, Debug)]
+struct Hevc {
+    pt: Pt,
+    resend: Option<Pt>,
+    level: u8,
+}
+
+impl Hevc {
+    fn from_payload(p: &PayloadParams) -> Option<Self> {
+        let spec = p.spec();
+        let ptl = spec.format.h265_profile_tier_level?;
+        (spec.codec == Codec::H265
+            && spec.clock_rate == Frequency::NINETY_KHZ
+            && ptl.profile_id() == 1
+            && ptl.tier_flag() == 0)
+            .then_some(Self {
+                pt: p.pt(),
+                resend: p.resend(),
+                level: ptl.level_id(),
+            })
+    }
+
+    fn parameter_sets(self, entry: &[u8]) -> Option<Vec<u8>> {
+        let (level, sets) = hevc_config(entry)?;
+        (level > 0 && level <= 180 && level <= self.level).then_some(sets)
+    }
+}
+
+// Configure str0m with an exact offered level. Its default (180) may rank
+// a lower, incompatible PT above a higher compatible one.
+fn select_hevc(offer: &SdpOffer, entry: &[u8]) -> Option<Hevc> {
+    let line = offer
         .media_lines
         .iter()
-        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_receiving())
-        .is_some_and(|m| {
-            m.rtp_params().iter().any(|p| {
-                let spec = p.spec();
-                m.pts.contains(&p.pt())
-                    && spec.codec == Codec::H265
-                    && spec.clock_rate == Frequency::NINETY_KHZ
-                    && spec.format.h265_profile_tier_level.is_some_and(|ptl| {
-                        ptl.profile_id() == 1
-                            && ptl.tier_flag() == 0
-                            && ptl.level_id() >= level
-                            && level > 0
-                            && level <= 180
-                    })
-            })
-        })
+        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_receiving())?;
+    line.rtp_params()
+        .iter()
+        .filter(|p| line.pts.contains(&p.pt()))
+        .filter_map(Hevc::from_payload)
+        .filter(|p| p.parameter_sets(entry).is_some())
+        .min_by_key(|p| p.level)
 }
 
 /// Concatenated parameter sets (SPS, PPS) of an `avc1` sample entry, in
@@ -146,23 +162,52 @@ pub fn to_annex_b(mut data: &[u8], prefix: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Starts a viewer session for `offer` (SDP); returns the SDP answer. The
-/// session ends when the viewer leaves, the stream ends or `cancel` fires;
-/// `cancel` is cancelled when it ends, so that a task watching the session
-/// stops with it.
-pub async fn start_session(
-    offer: SdpOffer,
-    codec: VideoCodec,
-    source: LiveTap,
+/// A negotiated connection, before opening a camera or transcoder subscription.
+pub struct Prepared {
+    rtc: Rtc,
+    sockets: Vec<Arc<UdpSocket>>,
+    answer: String,
+    hevc: Option<Hevc>,
+}
+
+/// Verify the actual negotiated payload before deciding whether to transcode.
+pub async fn prepare(
+    sdp: &str,
+    hevc_entry: Option<&[u8]>,
     host_ips: &[IpAddr],
-    cancel: CancellationToken,
-) -> Result<String, String> {
-    let mut rtc = RtcConfig::new()
+) -> Result<Prepared, String> {
+    let parse = || SdpOffer::from_sdp_string(sdp).map_err(|e| format!("invalid SDP: {e}"));
+    let offer = parse()?;
+    if let Some(entry) = hevc_entry
+        && let Some(selected) = select_hevc(&offer, entry)
+    {
+        let direct = negotiate(offer, Some(selected), host_ips).await?;
+        if direct
+            .hevc
+            .is_some_and(|p| p.pt == selected.pt && p.parameter_sets(entry).is_some())
+        {
+            return Ok(direct);
+        }
+        return negotiate(parse()?, None, host_ips).await;
+    }
+    negotiate(offer, None, host_ips).await
+}
+
+async fn negotiate(
+    offer: SdpOffer,
+    selected: Option<Hevc>,
+    host_ips: &[IpAddr],
+) -> Result<Prepared, String> {
+    let mut config = RtcConfig::new()
         .clear_codecs()
-        .enable_h264(codec == VideoCodec::H264)
-        .enable_h265(codec == VideoCodec::H265)
-        .enable_opus(true, false)
-        .build(Instant::now());
+        .enable_h264(selected.is_none())
+        .enable_opus(true, false);
+    if let Some(p) = selected {
+        config
+            .codec_config()
+            .add_h265(p.pt, p.resend, 1, 0, p.level);
+    }
+    let mut rtc = config.build(Instant::now());
     // One socket per address: str0m needs the exact local address of each
     // received packet, which a socket bound to 0.0.0.0 does not give.
     let mut sockets = Vec::new();
@@ -181,19 +226,65 @@ pub async fn start_session(
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("offre refusée : {e}"))?;
-    tracing::info!(%codec, candidates = ?candidates, "WebRTC viewer session starting");
-    tokio::spawn(async move {
-        let ended = cancel.clone();
-        if let Err(e) = run(rtc, sockets, source, cancel, codec).await {
-            tracing::debug!(error = %e, "WebRTC session ended with an error");
+    let hevc = answer
+        .media_lines
+        .iter()
+        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_sending())
+        .and_then(|m| {
+            m.rtp_params()
+                .iter()
+                .filter(|p| m.pts.contains(&p.pt()))
+                .find_map(Hevc::from_payload)
+        });
+    tracing::debug!(?candidates, "WebRTC host candidates");
+    Ok(Prepared {
+        rtc,
+        sockets,
+        answer: answer.to_sdp_string(),
+        hevc,
+    })
+}
+
+impl Prepared {
+    /// Video codec the sender will actually use.
+    pub fn codec(&self) -> VideoCodec {
+        if self.hevc.is_some() {
+            VideoCodec::H265
+        } else {
+            VideoCodec::H264
         }
-        ended.cancel();
-        tracing::info!("WebRTC viewer session ended");
-    });
-    Ok(answer.to_sdp_string())
+    }
+    /// Start the session and release its viewer slot when the task exits.
+    pub fn start(
+        self,
+        source: LiveTap,
+        cancel: CancellationToken,
+        slot: tokio::sync::OwnedSemaphorePermit,
+    ) -> String {
+        let codec = self.codec();
+        let Self {
+            rtc,
+            sockets,
+            answer,
+            hevc,
+        } = self;
+        tracing::info!(%codec,"WebRTC viewer session starting");
+        tokio::spawn(async move {
+            let _slot = slot;
+            let ended = cancel.clone();
+            if let Err(e) = run(rtc, sockets, source, cancel, codec, hevc).await {
+                tracing::debug!(error = %e, "WebRTC session ended with an error");
+            }
+            ended.cancel();
+            tracing::info!("WebRTC viewer session ended");
+        });
+        answer
+    }
 }
 
 struct Sender {
+    hevc: Option<Hevc>,
+    last_params: Option<Arc<rustnvr_core::VideoParams>>,
     codec: VideoCodec,
     skip_rasl: bool,
     mid: Option<Mid>,
@@ -206,12 +297,37 @@ struct Sender {
     started: bool,
 }
 
+impl Sender {
+    fn check_params(&mut self, params: &Arc<rustnvr_core::VideoParams>) -> Result<(), String> {
+        if params.codec != self.codec {
+            return Err("camera codec changed".into());
+        }
+        if let Some(h) = self.hevc
+            && !self
+                .last_params
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, params))
+        {
+            // Even a non-key frame may be the first one with new parameters.
+            if h.parameter_sets(&params.sample_entry).is_none() {
+                return Err("camera exceeds negotiated HEVC profile or level".into());
+            }
+            if self.last_params.as_deref() != Some(params.as_ref()) {
+                self.started = false;
+            }
+            self.last_params = Some(params.clone());
+        }
+        Ok(())
+    }
+}
+
 async fn run(
     mut rtc: Rtc,
     sockets: Vec<Arc<UdpSocket>>,
     source: LiveTap,
     cancel: CancellationToken,
     codec: VideoCodec,
+    hevc: Option<Hevc>,
 ) -> Result<(), String> {
     // Each socket forwards its datagrams with its own address.
     let (packets_tx, mut packets) =
@@ -233,6 +349,8 @@ async fn run(
     drop(packets_tx);
     let (_, mut frames) = source.subscribe();
     let mut s = Sender {
+        hevc,
+        last_params: None,
         codec,
         skip_rasl: false,
         mid: None,
@@ -266,15 +384,19 @@ async fn run(
                         s.mid = Some(m.mid);
                         s.pt = rtc.writer(m.mid).and_then(|w| {
                             w.payload_params()
-                                .find(|p| {
-                                    p.spec().codec
-                                        == match codec {
-                                            VideoCodec::H264 => Codec::H264,
-                                            VideoCodec::H265 => Codec::H265,
-                                        }
+                                .find(|p| match hevc {
+                                    Some(h) => {
+                                        p.pt() == h.pt
+                                            && Hevc::from_payload(p)
+                                                .is_some_and(|actual| actual.level == h.level)
+                                    }
+                                    None => p.spec().codec == Codec::H264,
                                 })
                                 .map(|p| p.pt())
                         });
+                        if s.pt.is_none() {
+                            return Err("no matching negotiated video payload".into());
+                        }
                     }
                     Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
                         s.audio_mid = Some(m.mid);
@@ -327,9 +449,10 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
     let (Some(mid), Some(pt)) = (s.mid, s.pt) else {
         return Ok(());
     };
-    if !s.connected || f.params.codec != s.codec {
+    if !s.connected {
         return Ok(());
     }
+    s.check_params(&f.params)?;
     if !s.started {
         if !f.is_key {
             return Ok(());
@@ -345,11 +468,10 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
     let prefix = if f.is_key {
         match s.codec {
             VideoCodec::H264 => h264_parameter_sets(&f.params.sample_entry).unwrap_or_default(),
-            VideoCodec::H265 => {
-                hevc_config(&f.params.sample_entry)
-                    .ok_or("invalid HEVC configuration")?
-                    .1
-            }
+            VideoCodec::H265 => s
+                .hevc
+                .and_then(|h| h.parameter_sets(&f.params.sample_entry))
+                .ok_or("invalid HEVC configuration")?,
         }
     } else {
         Vec::new()
@@ -452,10 +574,11 @@ mod tests {
             a=rtpmap:102 H264/90000\r\na=rtpmap:96 H265/90000\r\n\
             a=fmtp:96 level-id=180;profile-id=1;tier-flag=0\r\na=setup:actpass\r\n";
         let supports = |text: &str| {
-            accepts_hevc(
+            select_hevc(
                 &SdpOffer::from_sdp_string(text).expect("valid offer"),
                 &sample_hevc(),
             )
+            .is_some()
         };
         assert!(supports(sdp));
         assert!(supports(&sdp.replace("180", "150")));
@@ -468,6 +591,76 @@ mod tests {
         ] {
             assert!(!supports(&sdp.replace(from, to)), "{from} -> {to}");
         }
+    }
+
+    #[tokio::test]
+    async fn actual_answer_selects_compatible_payload_in_either_order() {
+        let mut entry = sample_hevc();
+        entry[106] = 180;
+        for pts in ["96 97", "97 96"] {
+            let sdp = format!(
+                "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+                m=video 9 UDP/TLS/RTP/SAVPF {pts} 102\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\n\
+                a=ice-ufrag:test\r\na=ice-pwd:fixture-test-signaling-123\r\na=setup:actpass\r\na=rtcp-mux\r\n\
+                a=fingerprint:sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n\
+                a=rtpmap:96 H265/90000\r\na=fmtp:96 level-id=156;profile-id=1;tier-flag=0\r\n\
+                a=rtpmap:97 H265/90000\r\na=fmtp:97 level-id=186;profile-id=1;tier-flag=0\r\n\
+                a=rtpmap:102 H264/90000\r\na=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n"
+            );
+            let ips = ["127.0.0.1".parse().expect("loopback")];
+            let direct = prepare(&sdp, Some(&entry), &ips)
+                .await
+                .expect("HEVC answer");
+            let h = direct.hevc.expect("compatible PT");
+            assert_eq!(h.pt, 97.into());
+            assert!(h.level >= 180);
+            assert!(direct.answer.contains("a=rtpmap:97 H265/90000"));
+            let fallback = prepare(&sdp.replace("186", "150"), Some(&entry), &ips)
+                .await
+                .expect("fallback");
+            assert_eq!(fallback.codec(), VideoCodec::H264);
+            assert!(fallback.answer.contains("a=rtpmap:102 H264/90000"));
+        }
+    }
+
+    #[test]
+    fn sender_stops_before_an_incompatible_parameter_change() {
+        let mut sender = Sender {
+            hevc: Some(Hevc {
+                pt: 96.into(),
+                resend: None,
+                level: 120,
+            }),
+            codec: VideoCodec::H265,
+            last_params: None,
+            skip_rasl: false,
+            mid: None,
+            pt: None,
+            audio_mid: None,
+            audio_pt: None,
+            connected: true,
+            started: false,
+        };
+        let params = |level| {
+            let mut entry = sample_hevc();
+            entry[106] = level;
+            Arc::new(rustnvr_core::VideoParams {
+                codec: VideoCodec::H265,
+                rfc6381_codec: String::new(),
+                width: 1920,
+                height: 1080,
+                clock_rate: 90000,
+                sample_entry: entry.into(),
+            })
+        };
+        sender.check_params(&params(120)).expect("initial level");
+        sender.started = true;
+        sender.check_params(&params(120)).expect("unchanged level");
+        assert!(sender.started);
+        sender.check_params(&params(93)).expect("compatible change");
+        assert!(!sender.started, "must wait for a keyframe");
+        sender.started = true;
+        assert!(sender.check_params(&params(150)).is_err());
     }
 
     #[test]
