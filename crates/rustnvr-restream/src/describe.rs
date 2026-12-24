@@ -4,6 +4,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use rustnvr_core::{AudioParams, VideoCodec, VideoFrame, VideoParams};
+use rustnvr_stream::parameter_sets::{self, child_box};
 use std::sync::Arc;
 
 /// RTP payload type of the video track.
@@ -144,70 +145,13 @@ impl Description {
     }
 }
 
-/// Child boxes of a sample entry whose own fields take `skip` bytes after
-/// its 8-byte header: the contents of the first box named `name`.
-fn child_box<'a>(entry: &'a [u8], skip: usize, name: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut rest = entry.get(8 + skip..)?;
-    loop {
-        let size = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        if size < 8 {
-            return None;
-        }
-        let body = rest.get(8..size)?;
-        if rest.get(4..8)? == name {
-            return Some(body);
-        }
-        rest = &rest[size..];
-    }
-}
-
-/// `count` parameter sets, each preceded by its 16-bit length, at `*pos`.
-fn read_sets(data: &[u8], pos: &mut usize, count: usize, out: &mut Vec<Vec<u8>>) -> Option<()> {
-    for _ in 0..count {
-        let len = usize::from(u16::from_be_bytes(
-            data.get(*pos..*pos + 2)?.try_into().ok()?,
-        ));
-        out.push(data.get(*pos + 2..*pos + 2 + len)?.to_vec());
-        *pos += 2 + len;
-    }
-    Some(())
-}
-
-/// Parameter sets of a video sample entry (`avc1` with `avcC`, or
-/// `hvc1`/`hev1` with `hvcC`): SPS then PPS, or VPS, SPS then PPS.
+/// Parameter sets in transmission order, without Annex B start codes.
 pub fn parameter_sets(params: &VideoParams) -> Option<Vec<Vec<u8>>> {
-    // A visual sample entry has 78 bytes of fields before its child boxes.
-    const VISUAL_FIELDS: usize = 78;
-    let mut out = Vec::new();
-    match params.codec {
-        VideoCodec::H264 => {
-            let avcc = child_box(&params.sample_entry, VISUAL_FIELDS, b"avcC")?;
-            let mut pos = 6;
-            read_sets(avcc, &mut pos, usize::from(avcc.get(5)? & 0x1f), &mut out)?;
-            let pps = usize::from(*avcc.get(pos)?);
-            pos += 1;
-            read_sets(avcc, &mut pos, pps, &mut out)?;
-        }
-        VideoCodec::H265 => {
-            let hvcc = child_box(&params.sample_entry, VISUAL_FIELDS, b"hvcC")?;
-            let arrays = *hvcc.get(22)?;
-            let mut pos = 23;
-            for _ in 0..arrays {
-                let count = usize::from(u16::from_be_bytes(
-                    hvcc.get(pos + 1..pos + 3)?.try_into().ok()?,
-                ));
-                pos += 3;
-                read_sets(hvcc, &mut pos, count, &mut out)?;
-            }
-            // VPS (32), SPS (33), PPS (34) in that order; nothing else (SEI).
-            out.retain(|s| {
-                s.first()
-                    .is_some_and(|b| (32..=34).contains(&((b >> 1) & 0x3f)))
-            });
-            out.sort_by_key(|s| (s[0] >> 1) & 0x3f);
-        }
-    }
-    (!out.is_empty()).then_some(out)
+    let sets = match params.codec {
+        VideoCodec::H264 => parameter_sets::avc(&params.sample_entry)?,
+        VideoCodec::H265 => parameter_sets::hevc(child_box(&params.sample_entry, 78, b"hvcC")?)?,
+    };
+    (!sets.is_empty()).then(|| sets.into_iter().map(<[u8]>::to_vec).collect())
 }
 
 /// Reads a descriptor header (tag, then a length of 1 to 4 bytes): the tag

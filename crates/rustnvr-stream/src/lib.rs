@@ -19,6 +19,7 @@ pub mod fanout;
 pub mod g711;
 pub mod live;
 pub mod metrics;
+pub mod parameter_sets;
 pub mod probe;
 pub mod session;
 pub mod supervisor;

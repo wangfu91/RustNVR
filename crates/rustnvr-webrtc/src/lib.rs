@@ -13,7 +13,7 @@
 
 use bytes::Bytes;
 use rustnvr_core::{VideoCodec, VideoFrame};
-use rustnvr_stream::LiveTap;
+use rustnvr_stream::{LiveTap, parameter_sets};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,42 +29,19 @@ use tokio_util::sync::CancellationToken;
 /// A session that does not connect within this delay is dropped.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+fn annex_b_sets(sets: Vec<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in sets {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
 /// Concatenated parameter sets (SPS, PPS) of an `avc1` sample entry, in
 /// Annex B form, to send before each key frame.
 pub fn h264_parameter_sets(sample_entry: &[u8]) -> Option<Vec<u8>> {
-    // avc1 entry: 8-byte box header, 78-byte visual sample entry, then child
-    // boxes including avcC.
-    let children = sample_entry.get(86..)?;
-    let mut pos = 0;
-    let avcc = loop {
-        let size = u32::from_be_bytes(children.get(pos..pos + 4)?.try_into().ok()?) as usize;
-        if children.get(pos + 4..pos + 8)? == b"avcC" {
-            break children.get(pos + 8..pos + size)?;
-        }
-        if size < 8 {
-            return None;
-        }
-        pos += size;
-    };
-    let mut out = Vec::new();
-    let mut i = 5;
-    let sps_count = avcc.get(i)? & 0x1f;
-    i += 1;
-    for _ in 0..sps_count {
-        let len = u16::from_be_bytes(avcc.get(i..i + 2)?.try_into().ok()?) as usize;
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(avcc.get(i + 2..i + 2 + len)?);
-        i += 2 + len;
-    }
-    let pps_count = *avcc.get(i)?;
-    i += 1;
-    for _ in 0..pps_count {
-        let len = u16::from_be_bytes(avcc.get(i..i + 2)?.try_into().ok()?) as usize;
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(avcc.get(i + 2..i + 2 + len)?);
-        i += 2 + len;
-    }
-    Some(out)
+    parameter_sets::avc(sample_entry).map(annex_b_sets)
 }
 
 /// A length-prefixed (4 bytes) access unit converted to Annex B.
