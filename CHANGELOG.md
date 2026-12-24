@@ -12,6 +12,8 @@ précautions) sont sur la page de chaque
   compatibles, avec conversion H.264 pour les autres.
 
 ### Corrections
+- **WebRTC** : une offre de repli sans vidéo H.264 compatible ne coupe
+  plus la session H.265 en cours.
 - **WebRTC** : le repli H.264 conserve la place du spectateur même à la
   limite de huit connexions. La vidéo H.265 reste disponible lorsque le
   client partage le transport de la piste audio (`max-bundle`).

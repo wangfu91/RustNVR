@@ -930,7 +930,9 @@ avec la réponse SDP du serveur.
   repli, le client le renvoie dans le POST `transcode=h264` pour reprendre
   la place de la session précédente, même avant la connexion ICE. Usage
   unique, limité au même compte, à la même caméra et au même flux. Un
-  identifiant absent ou périmé entraîne une admission ordinaire ;
+  identifiant absent ou périmé entraîne une admission ordinaire. Sans piste
+  vidéo compatible en émission, la réponse est 400 et la session précédente
+  reste active. Son identifiant reste utilisable pour une nouvelle tentative ;
 - candidats ICE « host » uniquement (pas de STUN/TURN) : l'adresse locale par
   laquelle le serveur joint le client, une socket UDP à port éphémère par
   spectateur. Le navigateur doit pouvoir joindre le serveur en UDP (réseau

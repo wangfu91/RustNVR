@@ -422,6 +422,32 @@ async fn eighth_viewer_can_replace_unconnected_hevc_once() {
         let denied = post_whep(addr, &offer, q, h).await;
         assert!(denied.starts_with("HTTP/1.1 503"), "{denied}");
     }
+    // A rejected replacement must neither evict the original eighth viewer
+    // nor consume its ticket. Retry with the same ticket and a valid offer.
+    let hevc_only = offer
+        .replace("96 102", "96")
+        .lines()
+        .filter(|line| !line.starts_with("a=rtpmap:102") && !line.starts_with("a=fmtp:102"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        + "\r\n";
+    for invalid in [
+        hevc_only,
+        offer.replace("a=recvonly", "a=sendonly"),
+        offer.replace("packetization-mode=1", "packetization-mode=2"),
+    ] {
+        let rejected = post_whep(addr, &invalid, query, &header).await;
+        assert!(
+            rejected.starts_with("HTTP/1.1 400"),
+            "{}",
+            rejected.lines().next().unwrap()
+        );
+        let ninth = whep(addr, &offer).await;
+        assert!(
+            ninth.starts_with("HTTP/1.1 503"),
+            "original viewer lost its slot"
+        );
+    }
     let fallback = post_whep(addr, &offer, query, &header).await;
     assert!(
         fallback.starts_with("HTTP/1.1 201") && fallback.contains("a=rtpmap:102 H264/90000"),

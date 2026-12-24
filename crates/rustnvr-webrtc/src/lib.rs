@@ -177,12 +177,29 @@ pub fn to_annex_b(mut data: &[u8], prefix: &[u8]) -> Vec<u8> {
     out
 }
 
+// Keep one validated binding from the SDP answer through to the writer.
+// An audio-only answer cannot be represented as a video session.
+#[derive(Clone, Copy)]
+enum Video {
+    Avc(Mid, Pt),
+    Hevc(Mid, Hevc),
+}
+
+impl Video {
+    fn codec(self) -> VideoCodec {
+        match self {
+            Self::Avc(..) => VideoCodec::H264,
+            Self::Hevc(..) => VideoCodec::H265,
+        }
+    }
+}
+
 /// A negotiated connection, before opening a camera or transcoder subscription.
 pub struct Prepared {
     rtc: Rtc,
     sockets: Vec<Arc<UdpSocket>>,
     answer: String,
-    hevc: Option<Hevc>,
+    video: Video,
 }
 
 /// Verify the actual negotiated payload before deciding whether to transcode.
@@ -192,27 +209,30 @@ pub async fn prepare(
     host_ips: &[IpAddr],
 ) -> Result<Prepared, String> {
     let parse = || SdpOffer::from_sdp_string(sdp).map_err(|e| format!("invalid SDP: {e}"));
-    let offer = parse()?;
+    let mut offer = parse()?;
     if let Some(entry) = hevc_entry
         && let Some(selected) = select_hevc(&offer, entry)
     {
-        let direct = negotiate(offer, Some(selected), host_ips).await?;
-        if direct
-            .hevc
-            .is_some_and(|p| p.pt == selected.pt && p.parameter_sets(entry).is_some())
+        if let Some(direct) = negotiate(offer, Some(selected), host_ips).await?
+            && let Video::Hevc(_, h) = direct.video
+            && h.pt == selected.pt
+            && h.parameter_sets(entry).is_some()
         {
             return Ok(direct);
         }
-        return negotiate(parse()?, None, host_ips).await;
+        // str0m consumed the original offer during the unsuccessful HEVC attempt.
+        offer = parse()?;
     }
-    negotiate(offer, None, host_ips).await
+    negotiate(offer, None, host_ips)
+        .await?
+        .ok_or_else(|| "no compatible H.264 video payload".to_owned())
 }
 
 async fn negotiate(
     offer: SdpOffer,
     selected: Option<Hevc>,
     host_ips: &[IpAddr],
-) -> Result<Prepared, String> {
+) -> Result<Option<Prepared>, String> {
     let mut config = RtcConfig::new()
         .clear_codecs()
         .enable_h264(selected.is_none())
@@ -241,33 +261,38 @@ async fn negotiate(
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("offre refusée : {e}"))?;
-    let hevc = answer
+    let video = answer
         .media_lines
         .iter()
-        .find(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_sending())
-        .and_then(|m| {
-            m.rtp_params()
-                .iter()
+        .filter(|m| !m.disabled && m.typ.to_string() == "video" && m.direction().is_sending())
+        .find_map(|m| {
+            let mid = m.mid();
+            rtc.writer(mid)?
+                .payload_params()
                 .filter(|p| m.pts.contains(&p.pt()))
-                .find_map(Hevc::from_payload)
+                .find_map(|p| {
+                    if selected.is_some() {
+                        Hevc::from_payload(p).map(|h| Video::Hevc(mid, h))
+                    } else {
+                        (p.spec().codec == Codec::H264
+                            && p.spec().clock_rate == Frequency::NINETY_KHZ)
+                            .then_some(Video::Avc(mid, p.pt()))
+                    }
+                })
         });
     tracing::debug!(?candidates, "WebRTC host candidates");
-    Ok(Prepared {
+    Ok(video.map(|video| Prepared {
         rtc,
         sockets,
         answer: answer.to_sdp_string(),
-        hevc,
-    })
+        video,
+    }))
 }
 
 impl Prepared {
     /// Video codec the sender will actually use.
     pub fn codec(&self) -> VideoCodec {
-        if self.hevc.is_some() {
-            VideoCodec::H265
-        } else {
-            VideoCodec::H264
-        }
+        self.video.codec()
     }
     /// The caller owns the session lifetime. Dropping the future stops
     /// the sender and its UDP readers before the viewer permit is reused.
@@ -281,12 +306,12 @@ impl Prepared {
             rtc,
             sockets,
             answer,
-            hevc,
+            video,
         } = self;
         let session = async move {
             let _ended = cancel.clone().drop_guard();
             tracing::info!(%codec, "WebRTC viewer session starting");
-            if let Err(e) = run(rtc, sockets, source, cancel, codec, hevc).await {
+            if let Err(e) = run(rtc, sockets, source, cancel, video).await {
                 tracing::debug!(error = %e, "WebRTC session ended with an error");
             }
             tracing::info!("WebRTC viewer session ended");
@@ -296,12 +321,9 @@ impl Prepared {
 }
 
 struct Sender {
-    hevc: Option<Hevc>,
+    video: Video,
     last_params: Option<Arc<rustnvr_core::VideoParams>>,
-    codec: VideoCodec,
     skip_rasl: bool,
-    mid: Option<Mid>,
-    pt: Option<Pt>,
     /// Audio track and Opus payload type, when the browser asked for sound.
     audio_mid: Option<Mid>,
     audio_pt: Option<Pt>,
@@ -312,10 +334,10 @@ struct Sender {
 
 impl Sender {
     fn check_params(&mut self, params: &Arc<rustnvr_core::VideoParams>) -> Result<(), String> {
-        if params.codec != self.codec {
+        if params.codec != self.video.codec() {
             return Err("camera codec changed".into());
         }
-        if let Some(h) = self.hevc
+        if let Video::Hevc(_, h) = self.video
             && !self
                 .last_params
                 .as_ref()
@@ -339,8 +361,7 @@ async fn run(
     sockets: Vec<Arc<UdpSocket>>,
     source: LiveTap,
     cancel: CancellationToken,
-    codec: VideoCodec,
-    hevc: Option<Hevc>,
+    video: Video,
 ) -> Result<(), String> {
     // Each socket forwards its datagrams with its own address.
     let (packets_tx, mut packets) =
@@ -362,12 +383,9 @@ async fn run(
     drop(packets_tx);
     let (_, mut frames) = source.subscribe();
     let mut s = Sender {
-        hevc,
+        video,
         last_params: None,
-        codec,
         skip_rasl: false,
-        mid: None,
-        pt: None,
         audio_mid: None,
         audio_pt: None,
         connected: false,
@@ -393,24 +411,6 @@ async fn run(
                         return Ok(());
                     }
                     Event::Connected => s.connected = true,
-                    Event::MediaAdded(m) if m.kind == MediaKind::Video => {
-                        s.mid = Some(m.mid);
-                        s.pt = rtc.writer(m.mid).and_then(|w| {
-                            w.payload_params()
-                                .find(|p| match hevc {
-                                    Some(h) => {
-                                        p.pt() == h.pt
-                                            && Hevc::from_payload(p)
-                                                .is_some_and(|actual| actual.level == h.level)
-                                    }
-                                    None => p.spec().codec == Codec::H264,
-                                })
-                                .map(|p| p.pt())
-                        });
-                        if s.pt.is_none() {
-                            return Err("no matching negotiated video payload".into());
-                        }
-                    }
                     Event::MediaAdded(m) if m.kind == MediaKind::Audio => {
                         s.audio_mid = Some(m.mid);
                         s.audio_pt = rtc.writer(m.mid).and_then(|w| {
@@ -459,9 +459,6 @@ async fn run(
 }
 
 fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), String> {
-    let (Some(mid), Some(pt)) = (s.mid, s.pt) else {
-        return Ok(());
-    };
     if !s.connected {
         return Ok(());
     }
@@ -471,23 +468,23 @@ fn send_frame(rtc: &mut Rtc, s: &mut Sender, f: &VideoFrame) -> Result<(), Strin
             return Ok(());
         }
         s.started = true;
-        s.skip_rasl = s.codec == VideoCodec::H265;
+        s.skip_rasl = matches!(s.video, Video::Hevc(..));
     } else if s.skip_rasl {
         if rustnvr_stream::session::h265_is_rasl(&f.data) {
             return Ok(());
         }
         s.skip_rasl = false;
     }
-    let prefix = if f.is_key {
-        match s.codec {
-            VideoCodec::H264 => h264_parameter_sets(&f.params.sample_entry).unwrap_or_default(),
-            VideoCodec::H265 => s
-                .hevc
-                .and_then(|h| h.parameter_sets(&f.params.sample_entry))
-                .ok_or("invalid HEVC configuration")?,
-        }
-    } else {
-        Vec::new()
+    let (mid, pt) = match s.video {
+        Video::Avc(mid, pt) => (mid, pt),
+        Video::Hevc(mid, h) => (mid, h.pt),
+    };
+    let prefix = match s.video {
+        _ if !f.is_key => Vec::new(),
+        Video::Avc(..) => h264_parameter_sets(&f.params.sample_entry).unwrap_or_default(),
+        Video::Hevc(_, h) => h
+            .parameter_sets(&f.params.sample_entry)
+            .ok_or("invalid HEVC configuration")?,
     };
     let data = to_annex_b(&f.data, &prefix);
     let clock = u64::from(f.params.clock_rate.max(1));
@@ -624,7 +621,9 @@ mod tests {
             let direct = prepare(&sdp, Some(&entry), &ips)
                 .await
                 .expect("HEVC answer");
-            let h = direct.hevc.expect("compatible PT");
+            let Video::Hevc(_, h) = direct.video else {
+                panic!("expected HEVC")
+            };
             assert_eq!(h.pt, 97.into());
             assert!(h.level >= 180);
             assert!(direct.answer.contains("a=rtpmap:97 H265/90000"));
@@ -639,16 +638,16 @@ mod tests {
     #[test]
     fn sender_stops_before_an_incompatible_parameter_change() {
         let mut sender = Sender {
-            hevc: Some(Hevc {
-                pt: 96.into(),
-                resend: None,
-                level: 120,
-            }),
-            codec: VideoCodec::H265,
+            video: Video::Hevc(
+                "0".into(),
+                Hevc {
+                    pt: 96.into(),
+                    resend: None,
+                    level: 120,
+                },
+            ),
             last_params: None,
             skip_rasl: false,
-            mid: None,
-            pt: None,
             audio_mid: None,
             audio_pt: None,
             connected: true,

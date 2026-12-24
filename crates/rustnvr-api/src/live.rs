@@ -57,32 +57,29 @@ struct Replacement {
     request: oneshot::Sender<Handoff>,
 }
 
-enum Admission {
+enum Admission<'a> {
     New(OwnedSemaphorePermit),
-    Replace(oneshot::Sender<Handoff>),
+    Replace(&'a str),
 }
 
 impl ViewerLimits {
-    // Claim once, scoped to the original account, camera and resolved stream.
+    // Check scope now, but consume the ticket only after successful negotiation.
     // No mutex is held across SDP negotiation or the handoff.
-    fn admit(
+    fn admit<'a>(
         &self,
-        token: Option<&str>,
+        token: Option<&'a str>,
         camera: &str,
         stream: &str,
         username: Option<&str>,
-    ) -> Result<Admission, ApiError> {
+    ) -> Result<Admission<'a>, ApiError> {
         if let Some(token) = token {
-            let mut map = self.replacements.lock().unwrap_or_else(|e| e.into_inner());
-            if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(token.to_owned())
+            let map = self.replacements.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = map.get(token)
+                && old.camera == camera
+                && old.stream == stream
+                && old.username.as_deref() == username
             {
-                let old = entry.get();
-                if old.camera == camera
-                    && old.stream == stream
-                    && old.username.as_deref() == username
-                {
-                    return Ok(Admission::Replace(entry.remove().request));
-                }
+                return Ok(Admission::Replace(token));
             }
         }
         self.reserve(camera).map(Admission::New)
@@ -384,9 +381,16 @@ pub(crate) async fn webrtc(
     // previous viewer already left, use the normal admission limit.
     let slot = match admission {
         Admission::New(slot) => slot,
-        Admission::Replace(request) => {
+        Admission::Replace(token) => {
+            let old = state
+                .viewers
+                .replacements
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(token);
             let (send, receive) = oneshot::channel();
-            if request.send(send).is_ok()
+            if let Some(old) = old
+                && old.request.send(send).is_ok()
                 && let Ok(slot) = receive.await
             {
                 slot
@@ -491,7 +495,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replacement_is_scoped_and_single_use() {
+    fn replacement_is_scoped_and_preflight_does_not_consume_it() {
         let limits = ViewerLimits::default();
         let slots: Vec<_> = (0..MAX_VIEWERS_PER_CAMERA)
             .map(|_| limits.reserve("cam").ok().expect("slot"))
@@ -515,11 +519,13 @@ mod tests {
         ));
         assert!(admit("cam", "sub", "alice").is_err());
         assert!(admit("cam", "main", "bob").is_err());
-        assert!(matches!(
-            admit("cam", "main", "alice"),
-            Ok(Admission::Replace(_))
-        ));
-        assert!(admit("cam", "main", "alice").is_err());
+        // An unsuccessful SDP attempt must leave the ticket available.
+        for _ in 0..2 {
+            assert!(matches!(
+                admit("cam", "main", "alice"),
+                Ok(Admission::Replace("ticket"))
+            ));
+        }
         drop(slots);
     }
 }
