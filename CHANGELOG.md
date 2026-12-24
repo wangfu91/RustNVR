@@ -7,7 +7,14 @@ précautions) sont sur la page de chaque
 
 ## Non publiée
 
+### Nouveautés
+- **Direct WebRTC** : diffusion H.265 sans réencodage pour les récepteurs
+  compatibles, avec conversion H.264 pour les autres.
+
 ### Corrections
+- **Direct** : les huit places par caméra sont partagées entre WebSocket
+  et WebRTC, avec ou sans conversion. À capacité atteinte, le lecteur
+  réessaie une fois le repli H.264 après 21 secondes.
 - **Direct WebRTC** : le lecteur conserve l’image quand le son arrive
   dans un flux distinct, au lieu de remplacer la vidéo par le son.
 

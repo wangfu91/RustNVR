@@ -17,6 +17,7 @@ use rustnvr_recorder::fmp4;
 use rustnvr_recorder::live_mux::{LiveMuxer, Push};
 use rustnvr_recorder::scan::find_box;
 use rustnvr_stream::LiveTap;
+use rustnvr_stream::session::h265_is_rasl;
 use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -474,25 +475,6 @@ async fn write_frame(
         }
         Push::Reset(_) => Ok(Some(Exit::SourceChanged)),
     }
-}
-
-/// True if a length-prefixed H.265 access unit holds a RASL picture (NAL
-/// unit types 8 and 9), which may refer to pictures before the CRA it
-/// follows.
-fn h265_is_rasl(mut data: &[u8]) -> bool {
-    while data.len() > 4 {
-        let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-        let Some(nal) = data.get(4..4 + len) else {
-            return false;
-        };
-        if let Some(&header) = nal.first()
-            && matches!((header >> 1) & 0x3f, 8 | 9)
-        {
-            return true;
-        }
-        data = &data[4 + len..];
-    }
-    false
 }
 
 /// The bypassed sound up to `pts` (90 kHz), for a converted picture.

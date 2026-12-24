@@ -611,6 +611,25 @@ fn h265_has_irap(mut data: &[u8]) -> bool {
     false
 }
 
+/// True if a length-prefixed H.265 access unit holds a RASL picture (NAL
+/// unit types 8 and 9), which may refer to pictures before the CRA it
+/// follows.
+pub fn h265_is_rasl(mut data: &[u8]) -> bool {
+    while data.len() > 4 {
+        let len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        let Some(nal) = data.get(4..4 + len) else {
+            return false;
+        };
+        if let Some(&header) = nal.first()
+            && matches!((header >> 1) & 0x3f, 8 | 9)
+        {
+            return true;
+        }
+        data = &data[4 + len..];
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::{audio_choice, h265_has_irap, unsupported_audio};
